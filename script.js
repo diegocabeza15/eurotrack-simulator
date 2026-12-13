@@ -40,6 +40,7 @@ const i18n = {
     toast_exported: "> ARCHIVO EXPORTADO",
     toast_empty: "> LA LISTA YA ESTÁ VACÍA",
     toast_cleared: "> LISTA LIMPIADA",
+    fallback_somafm: "> FUENTE ALTERNATIVA: SOMAFM (CATÁLOGO LIMITADO)",
   },
   en: {
     header_radio: "RADIO SYSTEM",
@@ -71,6 +72,7 @@ const i18n = {
     toast_exported: "> FILE EXPORTED",
     toast_empty: "> LIST IS ALREADY EMPTY",
     toast_cleared: "> LIST CLEARED",
+    fallback_somafm: "> ALTERNATIVE SOURCE: SOMAFM (LIMITED CATALOG)",
   },
 };
 
@@ -372,6 +374,7 @@ const LS_KEYS = {
 
 const state = {
   radios: [],
+  radioSource: "radio-browser",
   country: "",
   radioQuery: "",
   list: [],
@@ -402,6 +405,22 @@ function debounce(fn, ms) {
     clearTimeout(t);
     t = setTimeout(() => fn(...args), ms);
   };
+}
+async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const parentSignal = options.signal;
+  const abortFromParent = () => controller.abort();
+
+  if (parentSignal?.aborted) controller.abort();
+  else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
+
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timeout);
+    parentSignal?.removeEventListener("abort", abortFromParent);
+  }
 }
 function cleanField(s) {
   return String(s ?? "")
@@ -597,7 +616,7 @@ async function loadRadios(page = 1) {
     let res = null;
     for (const server of API_SERVERS) {
       try {
-        res = await fetch(
+        res = await fetchWithTimeout(
           `${server}/json/stations/search?${params.toString()}`,
           {
             signal: radiosAbort.signal,
@@ -605,8 +624,9 @@ async function loadRadios(page = 1) {
           },
         );
         if (res.ok) break;
+        console.warn(`Servidor ${server} respondió con ${res.status}`);
       } catch (err) {
-        if (err.name === "AbortError") throw err;
+        if (radiosAbort.signal.aborted) throw err;
         console.warn(`Servidor ${server} falló, probando el siguiente...`);
       }
     }
@@ -615,7 +635,7 @@ async function loadRadios(page = 1) {
       const additionalServers = await discoverApiServers(radiosAbort.signal);
       for (const server of additionalServers) {
         try {
-          res = await fetch(
+          res = await fetchWithTimeout(
             `${server}/json/stations/search?${params.toString()}`,
             {
               signal: radiosAbort.signal,
@@ -625,27 +645,92 @@ async function loadRadios(page = 1) {
           if (res.ok) break;
           console.warn(`Servidor ${server} respondió con ${res.status}`);
         } catch (err) {
-          if (err.name === "AbortError") throw err;
+          if (radiosAbort.signal.aborted) throw err;
           console.warn(`Servidor ${server} falló, probando el siguiente...`);
         }
       }
     }
 
-    if (!res || !res.ok) throw new Error("Todos los servidores fallaron");
+    let raw = null;
+    if (res?.ok) {
+      try {
+        raw = await res.json();
+        if (!Array.isArray(raw)) {
+          throw new Error("Radio-Browser devolvió una respuesta inválida");
+        }
+      } catch (err) {
+        if (radiosAbort.signal.aborted) throw err;
+        console.warn("Radio-Browser devolvió una respuesta inválida:", err);
+        raw = null;
+      }
+    }
 
-    const raw = await res.json();
-    state.radios = processRadios(raw);
+    if (raw?.length) {
+      state.radioSource = "radio-browser";
+      state.radios = processRadios(raw);
+      renderRadios();
+      renderPagination(raw.length === state.limit);
+      return;
+    }
+
+    state.radioSource = "somafm";
+    const fallback = await fetchSomaFmRadios(radiosAbort.signal);
+    const offset = (state.page - 1) * state.limit;
+    state.radios = fallback.slice(offset, offset + state.limit);
     renderRadios();
-    renderPagination(raw.length === state.limit);
+    renderPagination(fallback.length > offset + state.limit);
   } catch (err) {
-    if (err.name === "AbortError") return;
+    if (radiosAbort.signal.aborted) return;
     resultsEl.innerHTML = `<p class="text-[var(--danger)] font-mono text-sm py-8">${i18n[state.lang].error_conn} ${escapeHtml(err.message)}</p>`;
   }
 }
 
+async function fetchSomaFmRadios(signal) {
+  const res = await fetchWithTimeout(
+    "https://somafm.com/channels.json",
+    { signal },
+    10000,
+  );
+  if (!res.ok) {
+    throw new Error(`SomaFM respondió con ${res.status}`);
+  }
+
+  const data = await res.json();
+  if (!Array.isArray(data.channels)) {
+    throw new Error("SomaFM devolvió un catálogo inválido");
+  }
+
+  const query = state.radioQuery.toLocaleLowerCase();
+  return data.channels
+    .filter((channel) => {
+      if (!channel.id || !channel.title) return false;
+      if (state.country && state.country !== "US") return false;
+      const searchable = `${channel.title} ${channel.genre || ""} ${channel.description || ""}`;
+      return !query || searchable.toLocaleLowerCase().includes(query);
+    })
+    .map((channel) => ({
+      stationuuid: `somafm-${channel.id}`,
+      name: channel.title,
+      url: `https://ice6.somafm.com/${encodeURIComponent(channel.id)}-128-mp3`,
+      url_resolved: `https://ice6.somafm.com/${encodeURIComponent(channel.id)}-128-mp3`,
+      codec: "MP3",
+      bitrate: 128,
+      country: "US",
+      countryName: "United States",
+      tags: channel.genre || "",
+      language: "English",
+      lastcheckok: 1,
+      _compatible: true,
+    }));
+}
+
 async function discoverApiServers(signal) {
   try {
-    const res = await fetch(API_SERVER_DIRECTORY, { signal });
+    const res = await fetchWithTimeout(
+      API_SERVER_DIRECTORY,
+      { signal },
+      5000,
+    );
     if (!res.ok) {
       throw new Error(`El directorio respondió con ${res.status}`);
     }
@@ -710,8 +795,12 @@ function processRadios(raw) {
 
 function renderRadios() {
   const host = $("#radioResults");
+  const sourceNotice =
+    state.radioSource === "somafm"
+      ? `<p class="text-slate-500 font-mono text-xs mb-3">${i18n[state.lang].fallback_somafm}</p>`
+      : "";
   if (!state.radios.length) {
-    host.innerHTML = `<p class="text-slate-500 font-mono text-sm py-8">${i18n[state.lang].results_0}</p>`;
+    host.innerHTML = `${sourceNotice}<p class="text-slate-500 font-mono text-sm py-8">${i18n[state.lang].results_0}</p>`;
     return;
   }
 
@@ -722,11 +811,11 @@ function renderRadios() {
     filteredRadios = filteredRadios.filter((r) => !r._compatible);
 
   if (filteredRadios.length === 0) {
-    host.innerHTML = `<p class="text-slate-500 font-mono text-sm py-8">> NO HAY RADIOS CON ESTE FILTRO</p>`;
+    host.innerHTML = `${sourceNotice}<p class="text-slate-500 font-mono text-sm py-8">> NO HAY RADIOS CON ESTE FILTRO</p>`;
     return;
   }
 
-  host.innerHTML = filteredRadios.map(renderRadioCard).join("");
+  host.innerHTML = `${sourceNotice}${filteredRadios.map(renderRadioCard).join("")}`;
   updatePlayButtons();
 }
 
